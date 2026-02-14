@@ -1,0 +1,182 @@
+import pickle
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import SplineTransformer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (roc_auc_score, classification_report, 
+                            confusion_matrix, accuracy_score)
+from tabulate import tabulate
+import warnings
+warnings.filterwarnings('ignore')
+
+# Set style for plots
+plt.style.use('seaborn-v0_8')
+sns.set_palette("husl")
+
+def preprocess_data(X_df):
+    """Preprocess data with spline transformation for PSA"""
+    age = X_df['age'].values.reshape(-1, 1)
+    psa = X_df['PSA'].values.reshape(-1, 1)
+    pv = X_df['PV'].values.reshape(-1, 1)
+    pirads = X_df['PIRADS'].values.reshape(-1, 1)
+    ari = X_df['5ARI'].values.reshape(-1, 1)
+    
+    spline = SplineTransformer(degree=3, n_knots=5)
+    psa_spline = spline.fit_transform(psa)
+    
+    X_processed = np.hstack([
+        age,
+        psa_spline,
+        pv,
+        pirads,
+        ari
+    ])
+    
+    return X_processed
+
+def train_local_model(hospital_data):
+    """Train and evaluate a local model for a hospital"""
+    X = hospital_data.drop('sig_cancer', axis=1)
+    y = hospital_data['sig_cancer'].values.astype(int)
+    
+    X_processed = preprocess_data(X)
+    
+    X_train, X_test, y_train, y_test = train_test_split(
+        X_processed, y, test_size=0.2, random_state=42, stratify=y
+    )
+    
+    model = LogisticRegression(max_iter=1000)
+    model.fit(X_train, y_train)
+    
+    # Predictions
+    y_pred = model.predict(X_test)
+    y_prob = model.predict_proba(X_test)[:, 1]
+    
+    # Metrics
+    auc = roc_auc_score(y_test, y_prob)
+    accuracy = accuracy_score(y_test, y_pred)
+    report = classification_report(y_test, y_pred, output_dict=True)
+    cm = confusion_matrix(y_test, y_pred)
+    
+    return {
+        'model': model,
+        'auc': auc,
+        'accuracy': accuracy,
+        'report': report,
+        'confusion_matrix': cm,
+        'train_size': len(X_train),
+        'test_size': len(X_test)
+    }
+
+def plot_confusion_matrix(cm, hospital_name, save_dir='plots'):
+    """Plot and save confusion matrix"""
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', 
+                xticklabels=['Non-Cancer', 'Cancer'],
+                yticklabels=['Non-Cancer', 'Cancer'])
+    plt.xlabel('Predicted')
+    plt.ylabel('Actual')
+    plt.title(f'Confusion Matrix - {hospital_name}')
+    
+    # Save plot
+    if not os.path.exists(save_dir):
+        os.makedirs(save_dir)
+    plt.savefig(f"{save_dir}/{hospital_name}_confusion_matrix.png", 
+                bbox_inches='tight', dpi=300)
+    plt.close()
+
+def format_classification_report(report):
+    """Format classification report for display"""
+    # Convert report to DataFrame
+    report_df = pd.DataFrame(report).iloc[:-1, :].T
+    
+    # Format values
+    for col in report_df.columns:
+        report_df[col] = report_df[col].apply(
+            lambda x: f"{x:.3f}" if isinstance(x, (int, float)) else str(x)
+        )
+    
+    return report_df
+
+def main():
+    # Create directories
+    os.makedirs('plots', exist_ok=True)
+    os.makedirs('reports', exist_ok=True)
+    
+    # Load dataset
+    with open('data/data.pkl', 'rb') as f:
+        dataset = pickle.load(f)
+    
+    # Train models for each hospital
+    results = {}
+    for hosp_name, hosp_data in dataset.items():
+        print(f"\n{'='*60}")
+        print(f"Training model for {hosp_name}...")
+        print('='*60)
+        
+        df = pd.DataFrame(hosp_data)
+        
+        # Skip if no class variation
+        if df['sig_cancer'].nunique() == 1:
+            print(f"⚠️  Skipping {hosp_name}: No class variation")
+            results[hosp_name] = None
+            continue
+            
+        # Train model
+        results[hosp_name] = train_local_model(df)
+        
+        # Print metrics
+        print(f"\n📊 Evaluation Metrics:")
+        print(f"AUC: {results[hosp_name]['auc']:.4f}")
+        print(f"Accuracy: {results[hosp_name]['accuracy']:.4f}")
+        
+        # Display classification report
+        print("\n📋 Classification Report:")
+        report_df = format_classification_report(results[hosp_name]['report'])
+        print(tabulate(report_df, headers='keys', tablefmt='psql'))
+        
+        # Plot confusion matrix
+        plot_confusion_matrix(
+            results[hosp_name]['confusion_matrix'], 
+            hosp_name
+        )
+        print(f"\n📈 Confusion matrix saved to: plots/{hosp_name}_confusion_matrix.png")
+        
+        # Save detailed report
+        with open(f"reports/{hosp_name}_report.txt", 'w') as f:
+            f.write(f"Hospital: {hosp_name}\n")
+            f.write(f"AUC: {results[hosp_name]['auc']:.4f}\n")
+            f.write(f"Accuracy: {results[hosp_name]['accuracy']:.4f}\n")
+            f.write("\nClassification Report:\n")
+            f.write(tabulate(report_df, headers='keys', tablefmt='psql'))
+            f.write("\n\nConfusion Matrix:\n")
+            f.write(str(results[hosp_name]['confusion_matrix']))
+    
+    # Generate summary table
+    print("\n\n" + "="*70)
+    print("LOCAL MODEL PERFORMANCE SUMMARY")
+    print("="*70)
+    print(f"{'Hospital':<12} | {'AUC':>8} | {'Acc':>6} | {'Train':>6} | {'Test':>6} | {'Class 0':>8} | {'Class 1':>8}")
+    print("-"*70)
+    
+    for hosp_name, result in results.items():
+        if result is None:
+            print(f"{hosp_name:<12} | {'N/A':>8} | {'N/A':>6} | {'N/A':>6} | {'N/A':>6} | {'N/A':>8} | {'N/A':>8}")
+            continue
+            
+        report = result['report']
+        class_0 = report.get('0', {}).get('precision', 'N/A')
+        class_1 = report.get('1', {}).get('precision', 'N/A')
+        
+        auc_str = f"{result['auc']:.4f}"
+        acc_str = f"{result['accuracy']:.4f}"
+        print(f"{hosp_name:<12} | {auc_str:>8} | {acc_str:>6} | "
+              f"{result['train_size']:>6} | {result['test_size']:>6} | "
+              f"{class_0:>8} | {class_1:>8}")
+
+if __name__ == "__main__":
+    import os
+    main()

@@ -1,3 +1,4 @@
+import os
 import pickle
 import numpy as np
 import pandas as pd
@@ -81,12 +82,59 @@ def plot_confusion_matrix(cm, hospital_name, save_dir='plots'):
     plt.ylabel('Actual')
     plt.title(f'Confusion Matrix - {hospital_name}')
     
-    # Save plot
     if not os.path.exists(save_dir):
         os.makedirs(save_dir)
     plt.savefig(f"{save_dir}/{hospital_name}_confusion_matrix.png", 
                 bbox_inches='tight', dpi=300)
     plt.close()
+
+def get_country(hospital_name):
+    """Extract country from hospital name"""
+    country_map = {
+        'Germany1': 'Germany', 'Germany2': 'Germany',
+        'Turkey': 'Turkey', 'Spain': 'Spain', 'Italy': 'Italy',
+        'USA1': 'USA', 'USA2': 'USA',
+        'UK': 'UK', 'Finland': 'Finland',
+        'China1': 'China', 'China2': 'China',
+        'Netherlands': 'Netherlands', 'Korea': 'Korea'
+    }
+    return country_map.get(hospital_name, hospital_name)
+
+def plot_country_heatmap(results, save_dir='plots'):
+    """Generate heatmap for all countries showing performance metrics"""
+    country_metrics = {}
+    
+    for hosp_name, result in results.items():
+        if result is None:
+            continue
+        country = get_country(hosp_name)
+        if country not in country_metrics:
+            country_metrics[country] = {'auc': [], 'accuracy': []}
+        country_metrics[country]['auc'].append(result['auc'])
+        country_metrics[country]['accuracy'].append(result['accuracy'])
+    
+    agg_metrics = {}
+    for country, metrics in country_metrics.items():
+        agg_metrics[country] = {
+            'AUC': np.mean(metrics['auc']),
+            'Accuracy': np.mean(metrics['accuracy'])
+        }
+    
+    heatmap_df = pd.DataFrame(agg_metrics).T
+    
+    plt.figure(figsize=(10, 6))
+    sns.heatmap(heatmap_df, annot=True, fmt='.3f', cmap='YlOrRd', 
+                cbar_kws={'label': 'Score'}, linewidths=0.5)
+    plt.xlabel('Metric')
+    plt.ylabel('Country')
+    plt.title('Local Model Performance by Country')
+    plt.tight_layout()
+    
+    if not os.path.exists(save_dir):
+        os.makedirs(save_dir)
+    plt.savefig(f"{save_dir}/country_heatmap.png", bbox_inches='tight', dpi=300)
+    plt.close()
+    print(f"\n🌍 Country heatmap saved to: plots/country_heatmap.png")
 
 def format_classification_report(report):
     """Format classification report for display"""
@@ -177,6 +225,7 @@ def main():
               f"{result['train_size']:>6} | {result['test_size']:>6} | "
               f"{class_0:>8} | {class_1:>8}")
 
+    plot_country_heatmap(results)
+
 if __name__ == "__main__":
-    import os
     main()

@@ -71,17 +71,18 @@ def plot_performance():
 
 if __name__ == "__main__":
     # Define strategy
+    # In server.py - change this to wait for ALL clients before starting
     strategy = FedAvg(
-        fraction_fit=1.0,  # Sample 100% of available clients for training
-        fraction_evaluate=1.0,  # Sample 100% for evaluation
-        min_fit_clients=2,  # Minimum number of clients for training
-        min_evaluate_clients=2,  # Minimum for evaluation
-        min_available_clients=2,  # Wait for at least 2 clients
-        evaluate_metrics_aggregation_fn=weighted_average,  # Custom aggregation
+    fraction_fit=1.0,
+    fraction_evaluate=1.0,
+    min_fit_clients=2,  # Keep at 2 for training
+    min_evaluate_clients=2,
+    min_available_clients=12,  # <-- Change to 12 (your valid hospital count)
+    evaluate_metrics_aggregation_fn=weighted_average,
     )
     
     # Create ServerConfig object (not dict!)
-    config = ServerConfig(num_rounds=10)
+    config = ServerConfig(num_rounds=100)
     
     # Start server
     start_server(

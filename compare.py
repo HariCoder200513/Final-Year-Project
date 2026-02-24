@@ -359,9 +359,9 @@ def main():
     
     print(f"\\n{'='*70}")
     print("To run actual federated learning with free-riders:")
-    print("  1. Start server: python fl_server_with_free_riders.py")
+    print("  1. Start server: python fl_fr.py")
     print("  2. Start contributing clients: python client.py --hospital <name>")
-    print("  3. Start free-rider: python free_rider.py --hospital <name>")
+    print("  3. Start free-rider: python free_riding.py --hospital <name>")
     print(f"{'='*70}")
 
 

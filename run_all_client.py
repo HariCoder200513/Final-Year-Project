@@ -9,7 +9,7 @@ import argparse
 from multiprocessing import Process, Manager
 import signal
 
-def run_client(hospital_id: str, server_address: str, ready_event, start_event):
+def run_client(hospital_id: str, server_address: str, mode: str, ready_event, start_event):
     """Run a single client - waits for signal before connecting"""
     ready_event.set()  # Signal that this process is ready
     start_event.wait()  # Wait for main process to signal start
@@ -19,6 +19,7 @@ def run_client(hospital_id: str, server_address: str, ready_event, start_event):
         result = subprocess.run(
             [sys.executable, "client.py", 
              "--hospital", hospital_id,
+             "--mode", mode,
              "--server", server_address],
             capture_output=True,
             text=True
@@ -52,6 +53,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--server', default='localhost:8080')
     parser.add_argument('--data', default='data/data.pkl')
+    parser.add_argument('--mode', default='federated', choices=['federated', 'free_rider'])
     args = parser.parse_args()
     
     valid_hospitals = get_valid_hospitals(args.data)
@@ -71,7 +73,7 @@ def main():
     for i, hospital in enumerate(valid_hospitals):
         p = Process(
             target=run_client, 
-            args=(hospital, args.server, ready_events[i], start_event)
+            args=(hospital, args.server, args.mode, ready_events[i], start_event)
         )
         p.start()
         processes.append(p)

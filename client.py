@@ -1,275 +1,294 @@
-# client.py
+import argparse
+import json
+import os
+import pickle
+from datetime import datetime
+
 import flwr as fl
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
-import pandas as pd
-import numpy as np
+from sklearn.metrics import ConfusionMatrixDisplay, accuracy_score, confusion_matrix, roc_auc_score, roc_curve
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler, SplineTransformer
-from sklearn.metrics import roc_auc_score, accuracy_score
-import pickle
-import argparse
-import warnings
-warnings.filterwarnings('ignore')
+from sklearn.preprocessing import SplineTransformer, StandardScaler
 
-# Define PyTorch Model
+
 class ProstateCancerModel(nn.Module):
-    def __init__(self, input_dim):
-        super(ProstateCancerModel, self).__init__()
+    def __init__(self, input_dim: int):
+        super().__init__()
         self.linear = nn.Linear(input_dim, 1)
-    
+
     def forward(self, x):
         return torch.sigmoid(self.linear(x))
 
-# Load and preprocess data
-def preprocess_data(X_df):
-    """Preprocess data with spline transformation for PSA"""
-    # Extract features
-    age = X_df['age'].values.reshape(-1, 1)
-    psa = X_df['PSA'].values.reshape(-1, 1)
-    pv = X_df['PV'].values.reshape(-1, 1)
-    pirads = X_df['PIRADS'].values.reshape(-1, 1)
-    ari = X_df['5ARI'].values.reshape(-1, 1)
-    
-    # Apply spline transformation to PSA
-    # degree=3, n_knots=5 creates (n_knots + degree - 1) = 5 + 3 - 1 = 7 features
-    spline = SplineTransformer(degree=3, n_knots=5)
-    psa_spline = spline.fit_transform(psa)
-    
-    # Combine features: 1 (age) + 7 (psa_spline) + 1 (pv) + 1 (pirads) + 1 (ari) = 11 features
-    X_processed = np.hstack([
-        age,
-        psa_spline,
-        pv,
-        pirads,
-        ari
-    ])
-    
-    print(f"   Feature dimensions: age={age.shape[1]}, psa_spline={psa_spline.shape[1]}, " +
-          f"pv={pv.shape[1]}, pirads={pirads.shape[1]}, ari={ari.shape[1]}")
-    print(f"   Total features: {X_processed.shape[1]}")
-    
-    return X_processed
 
-def load_client_data(hospital_id):
-    """Load and preprocess hospital-specific data"""
-    try:
-        with open('data/data.pkl', 'rb') as f:
-            dataset = pickle.load(f)
-    except FileNotFoundError:
-        print(f"Error: data/data.pkl not found. Please ensure the data file exists.")
-        return None, None, None
-    
+def preprocess_data(X_df: pd.DataFrame, spline: SplineTransformer = None, scaler: StandardScaler = None, fit: bool = True):
+    age = X_df["age"].values.reshape(-1, 1)
+    psa = X_df["PSA"].values.reshape(-1, 1)
+    pv = X_df["PV"].values.reshape(-1, 1)
+    pirads = X_df["PIRADS"].values.reshape(-1, 1)
+    ari = X_df["5ARI"].values.reshape(-1, 1)
+
+    if fit:
+        spline = SplineTransformer(degree=3, n_knots=5)
+        psa_spline = spline.fit_transform(psa)
+    else:
+        psa_spline = spline.transform(psa)
+
+    X_processed = np.hstack([age, psa_spline, pv, pirads, ari])
+
+    if fit:
+        scaler = StandardScaler()
+        X_scaled = scaler.fit_transform(X_processed)
+    else:
+        X_scaled = scaler.transform(X_processed)
+    return X_scaled, spline, scaler
+
+
+def load_hospital_data(hospital_id: str, data_path: str = "data/data.pkl"):
+    with open(data_path, "rb") as f:
+        dataset = pickle.load(f)
+
     if hospital_id not in dataset:
-        print(f"Error: Hospital '{hospital_id}' not found in dataset.")
-        print(f"Available hospitals: {list(dataset.keys())}")
-        return None, None, None
-    
+        raise ValueError(f"Hospital '{hospital_id}' not found. Available: {list(dataset.keys())}")
+
     df = pd.DataFrame(dataset[hospital_id])
-    
-    # Check if data has required columns
-    required_cols = ['age', 'PSA', 'PV', 'PIRADS', '5ARI', 'sig_cancer']
-    if not all(col in df.columns for col in required_cols):
-        print(f"Error: Missing required columns. Found: {df.columns.tolist()}")
-        return None, None, None
-    
-    # Skip if no class variation
-    if df['sig_cancer'].nunique() == 1:
-        print(f"Warning: {hospital_id} has no class variation (all samples are class {df['sig_cancer'].iloc[0]})")
-        return None, None, None
-    
-    print(f"   Data shape: {df.shape}")
-    print(f"   Class distribution: {df['sig_cancer'].value_counts().to_dict()}")
-    
-    # Separate features and target
-    X = df.drop('sig_cancer', axis=1)
-    y = df['sig_cancer'].astype(int)
-    
-    # Preprocess data
-    X_processed = preprocess_data(X)
-    input_dim = X_processed.shape[1]  # Get actual input dimension
-    
-    # Normalize features
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X_processed)
-    
-    # Split data
+    if df["sig_cancer"].nunique() < 2:
+        raise ValueError(f"Hospital '{hospital_id}' has no class variation in sig_cancer.")
+
+    X = df.drop(columns=["sig_cancer"])
+    y = df["sig_cancer"].astype(int).values
+    X_scaled, spline, scaler = preprocess_data(X, fit=True)
+
     X_train, X_test, y_train, y_test = train_test_split(
         X_scaled, y, test_size=0.2, random_state=42, stratify=y
     )
-    
-    # Convert to PyTorch tensors
+
     train_dataset = torch.utils.data.TensorDataset(
         torch.tensor(X_train, dtype=torch.float32),
-        torch.tensor(y_train.values, dtype=torch.float32).unsqueeze(1)
+        torch.tensor(y_train, dtype=torch.float32).reshape(-1, 1),
     )
-    
     test_dataset = torch.utils.data.TensorDataset(
         torch.tensor(X_test, dtype=torch.float32),
-        torch.tensor(y_test.values, dtype=torch.float32).unsqueeze(1)
+        torch.tensor(y_test, dtype=torch.float32).reshape(-1, 1),
     )
-    
-    return train_dataset, test_dataset, input_dim
 
-# Flower Client
-class FederatedClient(fl.client.NumPyClient):
-    def __init__(self, hospital_id):
+    return train_dataset, test_dataset, X_train.shape[1], {"spline": spline, "scaler": scaler}
+
+
+def evaluate_model(model: nn.Module, dataset: torch.utils.data.TensorDataset, device: torch.device):
+    loader = torch.utils.data.DataLoader(dataset, batch_size=64, shuffle=False)
+    model.eval()
+    y_true = []
+    y_prob = []
+    with torch.no_grad():
+        for x, y in loader:
+            x = x.to(device)
+            pred = model(x).cpu().numpy().flatten()
+            y_prob.extend(pred.tolist())
+            y_true.extend(y.numpy().flatten().tolist())
+    y_true = np.asarray(y_true)
+    y_prob = np.asarray(y_prob)
+    y_pred = (y_prob >= 0.5).astype(int)
+    return {
+        "auc": float(roc_auc_score(y_true, y_prob)),
+        "accuracy": float(accuracy_score(y_true, y_pred)),
+        "n_eval": int(len(y_true)),
+        "y_true": y_true.tolist(),
+        "y_prob": y_prob.tolist(),
+        "y_pred": y_pred.tolist(),
+    }
+
+
+class HospitalClient(fl.client.NumPyClient):
+    def __init__(self, hospital_id: str, mode: str):
         self.hospital_id = hospital_id
-        self.train_dataset, self.test_dataset, self.input_dim = load_client_data(hospital_id)
-        
-        if self.train_dataset is None:
-            raise ValueError(f"Failed to load data for hospital {hospital_id}")
-        
-        # Create model with actual input dimension
-        self.model = ProstateCancerModel(input_dim=self.input_dim)
+        self.mode = mode
+        self.train_dataset, self.test_dataset, self.input_dim, self.preprocessors = load_hospital_data(hospital_id)
+        self.model = ProstateCancerModel(self.input_dim)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model.to(self.device)
-        
-        print(f"✅ Client initialized for {hospital_id}")
-        print(f"   - Device: {self.device}")
-        print(f"   - Input dimension: {self.input_dim}")
-        print(f"   - Training samples: {len(self.train_dataset)}")
-        print(f"   - Test samples: {len(self.test_dataset)}")
-        print(f"   - Model parameters: {sum(p.numel() for p in self.model.parameters())}")
-    
+        self.round_idx = 0
+        self.eval_history = []
+
     def get_parameters(self, config):
-        """Return model parameters as NumPy arrays"""
         return [val.cpu().numpy() for _, val in self.model.state_dict().items()]
-    
+
     def set_parameters(self, parameters):
-        """Load parameters from NumPy arrays"""
         params_dict = zip(self.model.state_dict().keys(), parameters)
         state_dict = {k: torch.tensor(v) for k, v in params_dict}
         self.model.load_state_dict(state_dict, strict=True)
-    
+
     def fit(self, parameters, config):
-        """Train the model locally"""
         self.set_parameters(parameters)
-        
-        # Training configuration
-        epochs = config.get("epochs", 5)
-        lr = config.get("lr", 0.0001)
-        batch_size = config.get("batch_size", 32)
-        
+        self.round_idx += 1
+
+        if self.mode == "free_rider":
+            return self.get_parameters(config={}), 0, {
+                "hospital": self.hospital_id,
+                "mode": self.mode,
+                "free_rider": True,
+            }
+
+        epochs = int(config.get("epochs", 5))
+        lr = float(config.get("lr", 1e-3))
+        batch_size = int(config.get("batch_size", 32))
+        train_loader = torch.utils.data.DataLoader(self.train_dataset, batch_size=batch_size, shuffle=True)
+
         optimizer = torch.optim.Adam(self.model.parameters(), lr=lr)
         criterion = nn.BCELoss()
-        
-        train_loader = torch.utils.data.DataLoader(
-            self.train_dataset, batch_size=batch_size, shuffle=True
-        )
-        
-        print(f"\n📚 Training {self.hospital_id} for {epochs} epochs...")
-        
-        # Training loop
         self.model.train()
-        total_loss = 0
-        for epoch in range(epochs):
-            epoch_loss = 0
-            batch_count = 0
-            for inputs, labels in train_loader:
-                inputs, labels = inputs.to(self.device), labels.to(self.device)
-                
-                # Verify dimensions
-                if epoch == 0 and batch_count == 0:
-                    print(f"   Input shape: {inputs.shape}, Label shape: {labels.shape}")
-                
+
+        for _ in range(epochs):
+            for x, y in train_loader:
+                x, y = x.to(self.device), y.to(self.device)
                 optimizer.zero_grad()
-                outputs = self.model(inputs)
-                loss = criterion(outputs, labels)
+                out = self.model(x)
+                loss = criterion(out, y)
                 loss.backward()
                 optimizer.step()
-                epoch_loss += loss.item()
-                batch_count += 1
-            
-            avg_loss = epoch_loss / len(train_loader)
-            total_loss += avg_loss
-            print(f"   Epoch {epoch+1}/{epochs} - Loss: {avg_loss:.4f}")
-        
-        print(f"✅ Training completed for {self.hospital_id}")
-        
-        # Return updated parameters and training info
+
         return self.get_parameters(config={}), len(self.train_dataset), {
-            "loss": total_loss / epochs,
-            "hospital": self.hospital_id
-        }
-    
-    def evaluate(self, parameters, config):
-        """Evaluate the model on local test set"""
-        self.set_parameters(parameters)
-        criterion = nn.BCELoss()
-        
-        test_loader = torch.utils.data.DataLoader(
-            self.test_dataset, batch_size=32, shuffle=False
-        )
-        
-        self.model.eval()
-        y_true = []
-        y_pred = []
-        total_loss = 0
-        
-        with torch.no_grad():
-            for inputs, labels in test_loader:
-                inputs, labels = inputs.to(self.device), labels.to(self.device)
-                outputs = self.model(inputs)
-                loss = criterion(outputs, labels)
-                total_loss += loss.item()
-                
-                y_true.extend(labels.cpu().numpy())
-                y_pred.extend(outputs.cpu().numpy())
-        
-        y_true = np.array(y_true).flatten()
-        y_pred = np.array(y_pred).flatten()
-        
-        # Calculate metrics
-        auc = roc_auc_score(y_true, y_pred)
-        accuracy = accuracy_score(y_true, (y_pred > 0.5).astype(int))
-        avg_loss = total_loss / len(test_loader)
-        
-        print(f"📊 Evaluation for {self.hospital_id}: AUC={auc:.4f}, Accuracy={accuracy:.4f}")
-        
-        return avg_loss, len(self.test_dataset), {
-            "auc": float(auc),
-            "accuracy": float(accuracy),
             "hospital": self.hospital_id,
-            "loss": avg_loss
+            "mode": self.mode,
+            "free_rider": False,
         }
+
+    def evaluate(self, parameters, config):
+        self.set_parameters(parameters)
+        metrics = evaluate_model(self.model, self.test_dataset, self.device)
+        self.eval_history.append(
+            {
+                "round": self.round_idx,
+                "auc": metrics["auc"],
+                "accuracy": metrics["accuracy"],
+                "n_eval": metrics["n_eval"],
+                "timestamp": datetime.now().isoformat(),
+            }
+        )
+        return 0.0, len(self.test_dataset), {
+            "hospital": self.hospital_id,
+            "mode": self.mode,
+            "free_rider": self.mode == "free_rider",
+            "auc": metrics["auc"],
+            "accuracy": metrics["accuracy"],
+        }
+
+    def save_results(self, out_dir: str = "client_results"):
+        os.makedirs(out_dir, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        result_path = os.path.join(out_dir, f"{self.hospital_id}_{self.mode}_{stamp}.json")
+        payload = {
+            "hospital": self.hospital_id,
+            "mode": self.mode,
+            "eval_history": self.eval_history,
+        }
+        with open(result_path, "w") as f:
+            json.dump(payload, f, indent=2)
+
+        if self.eval_history:
+            rounds = [p["round"] for p in self.eval_history]
+            aucs = [p["auc"] for p in self.eval_history]
+            accs = [p["accuracy"] for p in self.eval_history]
+            plt.figure(figsize=(8, 4))
+            plt.plot(rounds, aucs, marker="o", label="AUC")
+            plt.plot(rounds, accs, marker="o", label="Accuracy")
+            plt.xlabel("Round")
+            plt.ylabel("Score")
+            plt.ylim(0.0, 1.0)
+            plt.title(f"{self.hospital_id} ({self.mode})")
+            plt.grid(alpha=0.3)
+            plt.legend()
+            plt.tight_layout()
+            plt.savefig(os.path.join(out_dir, f"{self.hospital_id}_{self.mode}_{stamp}.png"), dpi=300)
+            plt.close()
+
+
+def run_local_training(hospital_id: str, out_dir: str = "local_results"):
+    train_dataset, test_dataset, input_dim, _ = load_hospital_data(hospital_id)
+    model = ProstateCancerModel(input_dim)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+
+    loader = torch.utils.data.DataLoader(train_dataset, batch_size=32, shuffle=True)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    criterion = nn.BCELoss()
+    model.train()
+    for _ in range(50):
+        for x, y in loader:
+            x, y = x.to(device), y.to(device)
+            optimizer.zero_grad()
+            out = model(x)
+            loss = criterion(out, y)
+            loss.backward()
+            optimizer.step()
+
+    metrics = evaluate_model(model, test_dataset, device)
+    os.makedirs(out_dir, exist_ok=True)
+    y_true = np.asarray(metrics["y_true"])
+    y_prob = np.asarray(metrics["y_prob"])
+    y_pred = np.asarray(metrics["y_pred"])
+    cm = confusion_matrix(y_true, y_pred)
+    fpr, tpr, _ = roc_curve(y_true, y_prob)
+
+    output = {
+        "hospital": hospital_id,
+        "mode": "local",
+        "metrics": {k: v for k, v in metrics.items() if k not in {"y_true", "y_prob", "y_pred"}},
+        "timestamp": datetime.now().isoformat(),
+    }
+    with open(os.path.join(out_dir, f"{hospital_id}_local.json"), "w") as f:
+        json.dump(output, f, indent=2)
+    torch.save(model.state_dict(), os.path.join(out_dir, f"{hospital_id}_local_model.pth"))
+
+    plt.figure(figsize=(10, 4))
+    plt.subplot(1, 2, 1)
+    plt.plot(fpr, tpr, label=f"AUC={metrics['auc']:.3f}")
+    plt.plot([0, 1], [0, 1], linestyle="--", color="gray")
+    plt.xlabel("FPR")
+    plt.ylabel("TPR")
+    plt.title(f"ROC - {hospital_id}")
+    plt.legend()
+    plt.grid(alpha=0.3)
+
+    plt.subplot(1, 2, 2)
+    disp = ConfusionMatrixDisplay(confusion_matrix=cm)
+    disp.plot(ax=plt.gca(), colorbar=False)
+    plt.title(f"Confusion Matrix - {hospital_id}")
+    plt.tight_layout()
+    plt.savefig(os.path.join(out_dir, f"{hospital_id}_local_visualization.png"), dpi=300)
+    plt.close()
+
+    print(json.dumps(output, indent=2))
+
 
 def main():
-    parser = argparse.ArgumentParser(description='Federated Learning Client')
-    parser.add_argument('--hospital', type=str, required=True, 
-                       help='Hospital ID (e.g., Germany1, Spain, etc.)')
-    parser.add_argument('--server', type=str, default='localhost:8080',
-                       help='Server address (default: localhost:8080)')
-    
+    parser = argparse.ArgumentParser(description="Unified hospital client: local/federated/free-rider")
+    parser.add_argument("--hospital", required=True, help="Hospital ID from data/data.pkl")
+    parser.add_argument(
+        "--mode",
+        default="federated",
+        choices=["local", "federated", "free_rider"],
+        help="local: standalone training, federated: contribute updates, free_rider: evaluate only",
+    )
+    parser.add_argument("--server", default="localhost:8080")
     args = parser.parse_args()
-    
-    print(f"🏥 Starting Federated Learning Client for Hospital: {args.hospital}")
-    print(f"🌐 Connecting to server at: {args.server}")
-    
+
+    if args.mode == "local":
+        run_local_training(args.hospital)
+        return
+
+    client = HospitalClient(args.hospital, args.mode)
     try:
-        # Create client
-        client = FederatedClient(args.hospital)
-        
-        # Start Flower client with to_client() for newer versions
         try:
-            # Try new API first
-            fl.client.start_client(
-                server_address=args.server,
-                client=client.to_client()
-            )
+            fl.client.start_client(server_address=args.server, client=client.to_client())
         except AttributeError:
-            # Fall back to old API
-            fl.client.start_numpy_client(
-                server_address=args.server,
-                client=client
-            )
-    except Exception as e:
-        print(f"❌ Error: {e}")
-        import traceback
-        traceback.print_exc()
-        return 1
-    
-    return 0
+            fl.client.start_numpy_client(server_address=args.server, client=client)
+    finally:
+        client.save_results(out_dir="client_results")
+
 
 if __name__ == "__main__":
-    exit(main())
+    main()

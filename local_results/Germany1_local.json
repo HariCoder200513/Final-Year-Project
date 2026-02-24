@@ -1,0 +1,10 @@
+{
+  "hospital": "Germany1",
+  "mode": "local",
+  "metrics": {
+    "auc": 0.848371777476255,
+    "accuracy": 0.7677419354838709,
+    "n_eval": 155
+  },
+  "timestamp": "2026-02-24T09:59:08.828869"
+}

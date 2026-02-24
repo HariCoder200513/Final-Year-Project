@@ -1,7 +1,7 @@
 {
   "rounds": [],
   "avg_auc": [],
-  "contributing_clients": [],
+  "contributors": [],
   "free_riders": [],
-  "hospital_metrics": {}
+  "hospitals": {}
 }

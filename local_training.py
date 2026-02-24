@@ -4,9 +4,11 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
+import torch
+import torch.nn as nn
+import torch.optim as optim
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import SplineTransformer
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (roc_auc_score, classification_report, 
                             confusion_matrix, accuracy_score)
 from tabulate import tabulate
@@ -16,6 +18,14 @@ warnings.filterwarnings('ignore')
 # Set style for plots
 plt.style.use('seaborn-v0_8')
 sns.set_palette("husl")
+
+class PyTorchLogisticRegression(nn.Module):
+    def __init__(self, input_dim):
+        super().__init__()
+        self.linear = nn.Linear(input_dim, 1)
+    
+    def forward(self, x):
+        return torch.sigmoid(self.linear(x))
 
 def preprocess_data(X_df):
     """Preprocess data with spline transformation for PSA"""
@@ -43,18 +53,40 @@ def train_local_model(hospital_data):
     X = hospital_data.drop('sig_cancer', axis=1)
     y = hospital_data['sig_cancer'].values.astype(int)
     
+    psa = X['PSA'].values.reshape(-1, 1)
+    spline = SplineTransformer(degree=3, n_knots=5)
+    spline.fit(psa)
+    
     X_processed = preprocess_data(X)
     
     X_train, X_test, y_train, y_test = train_test_split(
         X_processed, y, test_size=0.2, random_state=42, stratify=y
     )
     
-    model = LogisticRegression(max_iter=1000)
-    model.fit(X_train, y_train)
+    # Convert to tensors
+    X_train_t = torch.tensor(X_train, dtype=torch.float32)
+    y_train_t = torch.tensor(y_train, dtype=torch.float32).reshape(-1, 1)
+    X_test_t = torch.tensor(X_test, dtype=torch.float32)
+    
+    # Create and train PyTorch model
+    input_dim = X_train.shape[1]
+    model = PyTorchLogisticRegression(input_dim)
+    
+    criterion = nn.BCELoss()
+    optimizer = optim.Adam(model.parameters(), lr=0.01)
+    
+    for epoch in range(500):
+        optimizer.zero_grad()
+        outputs = model(X_train_t)
+        loss = criterion(outputs, y_train_t)
+        loss.backward()
+        optimizer.step()
     
     # Predictions
-    y_pred = model.predict(X_test)
-    y_prob = model.predict_proba(X_test)[:, 1]
+    model.eval()
+    with torch.no_grad():
+        y_prob = model(X_test_t).numpy().flatten()
+        y_pred = (y_prob >= 0.5).astype(int)
     
     # Metrics
     auc = roc_auc_score(y_test, y_prob)
@@ -64,6 +96,7 @@ def train_local_model(hospital_data):
     
     return {
         'model': model,
+        'preprocessor': spline,
         'auc': auc,
         'accuracy': accuracy,
         'report': report,
@@ -175,6 +208,15 @@ def main():
             
         # Train model
         results[hosp_name] = train_local_model(df)
+        
+        # Save model
+        model_path = f"{hosp_name}_model.pth"
+        torch.save({
+            'model_state_dict': results[hosp_name]['model'].state_dict(),
+            'input_dim': results[hosp_name]['model'].linear.in_features,
+            'preprocessor': results[hosp_name]['preprocessor']
+        }, model_path)
+        print(f"💾 Model saved to: {model_path}")
         
         # Print metrics
         print(f"\n📊 Evaluation Metrics:")

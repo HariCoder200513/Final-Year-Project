@@ -11,6 +11,11 @@ import seaborn as sns
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import SplineTransformer, StandardScaler
+try:
+    from tqdm.auto import tqdm
+except Exception:
+    def tqdm(iterable=None, *args, **kwargs):
+        return iterable
 
 
 @dataclass
@@ -152,6 +157,36 @@ def compute_av_metrics(diag_values: np.ndarray, col_weights: np.ndarray) -> Dict
     return {"AV-H": av_h, "AV-W": av_w, "AV-DIAG": av_diag}
 
 
+def bootstrap_ci_mean(values: np.ndarray, n_boot: int = 1000, alpha: float = 0.05, seed: int = 123) -> Tuple[float, float]:
+    vals = np.asarray(values, dtype=float)
+    vals = vals[~np.isnan(vals)]
+    if len(vals) == 0:
+        return np.nan, np.nan
+    rng = np.random.default_rng(seed)
+    means = []
+    for _ in range(n_boot):
+        sample = rng.choice(vals, size=len(vals), replace=True)
+        means.append(np.mean(sample))
+    lo = float(np.percentile(means, 100 * (alpha / 2)))
+    hi = float(np.percentile(means, 100 * (1 - alpha / 2)))
+    return lo, hi
+
+
+def paired_permutation_pvalue(x: np.ndarray, y: np.ndarray, n_perm: int = 2000, seed: int = 123) -> float:
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    mask = ~(np.isnan(x) | np.isnan(y))
+    d = x[mask] - y[mask]
+    if len(d) == 0:
+        return np.nan
+    obs = abs(np.mean(d))
+    rng = np.random.default_rng(seed)
+    signs = rng.choice([-1.0, 1.0], size=(n_perm, len(d)))
+    perm_means = np.abs(np.mean(signs * d, axis=1))
+    p = (np.sum(perm_means >= obs) + 1) / (n_perm + 1)
+    return float(p)
+
+
 def run_matrices(
     data: Dict[str, pd.DataFrame],
     repetitions: int,
@@ -159,6 +194,9 @@ def run_matrices(
     local_epochs: int,
     lr: float,
     out_dir: str,
+    ci_bootstraps: int = 1000,
+    perm_tests: int = 2000,
+    show_progress: bool = True,
 ):
     hospitals = list(data.keys())
     h_idx = {h: i for i, h in enumerate(hospitals)}
@@ -169,10 +207,13 @@ def run_matrices(
     cen_diag = []
     fl_diag = []
     fr_diag = {h: [] for h in hospitals}
+    local_diag_runs = []
+    fr_diag_runs = []
 
-    for rep in range(repetitions):
+    for rep in tqdm(range(repetitions), desc="Matrix reps", disable=not show_progress):
         split = split_hospitals(data, rep_seed=1000 + rep, test_size=0.2)
         col_weights = np.array([split[h]["n_total"] for h in hospitals], dtype=float)
+        rep_local_diag = []
 
         # Local matrix (rows: train hospital model, cols: test hospital)
         for h_train in hospitals:
@@ -192,6 +233,8 @@ def run_matrices(
                     i, j = h_idx[h_train], h_idx[h_test]
                     local_mat_sum[i, j] += auc
                     local_mat_cnt[i, j] += 1
+                if h_test == h_train:
+                    rep_local_diag.append(auc)
 
         # Centralized and FL on all hospitals; evaluate diagonal only
         comb_train = []
@@ -221,8 +264,10 @@ def run_matrices(
             rep_fl_diag.append(safe_auc(y_te, predict_proba(x_te, w_fl, b_fl)))
         cen_diag.append(rep_cen_diag)
         fl_diag.append(rep_fl_diag)
+        local_diag_runs.append(rep_local_diag)
 
         # FR (LSO style): exclude each hospital, train on others, test on full excluded hospital
+        rep_fr_diag = []
         for h_out in hospitals:
             others = [h for h in hospitals if h != h_out]
             train_rows = []
@@ -242,16 +287,18 @@ def run_matrices(
             auc_fr = safe_auc(split[h_out]["y_full"], predict_proba(x_full, w_fr, b_fr))
             if not np.isnan(auc_fr):
                 fr_diag[h_out].append(auc_fr)
+            rep_fr_diag.append(auc_fr)
+        fr_diag_runs.append(rep_fr_diag)
 
-        if (rep + 1) % max(1, repetitions // 10) == 0:
-            print(f"[matrices] completed {rep + 1}/{repetitions}")
 
     local_avg = np.divide(local_mat_sum, local_mat_cnt, out=np.full_like(local_mat_sum, np.nan), where=local_mat_cnt > 0)
     local_df = matrix_to_df(local_avg, hospitals, hospitals)
     local_df.to_csv(os.path.join(out_dir, "local_cross_eval_matrix.csv"))
 
+    local_diag_runs_np = np.asarray(local_diag_runs, dtype=float)
     cen_diag_np = np.asarray(cen_diag, dtype=float)
     fl_diag_np = np.asarray(fl_diag, dtype=float)
+    fr_diag_runs_np = np.asarray(fr_diag_runs, dtype=float)
     fr_diag_np = np.array([np.nanmean(fr_diag[h]) if fr_diag[h] else np.nan for h in hospitals], dtype=float)
     weights = np.array([len(data[h]) for h in hospitals], dtype=float)
 
@@ -335,6 +382,96 @@ def run_matrices(
     plt.savefig(os.path.join(out_dir, "strategy_comparison_overall.png"), dpi=300)
     plt.close()
 
+    # Uncertainty summary (overall across repetitions)
+    overall_runs = pd.DataFrame(
+        {
+            "Local": np.nanmean(local_diag_runs_np, axis=1),
+            "FL": np.nanmean(fl_diag_np, axis=1),
+            "FR_LSO": np.nanmean(fr_diag_runs_np, axis=1),
+        }
+    )
+    uncertainty_overall = []
+    for strat in ["Local", "FL", "FR_LSO"]:
+        vals = overall_runs[strat].values
+        lo, hi = bootstrap_ci_mean(vals, n_boot=ci_bootstraps, seed=123)
+        uncertainty_overall.append(
+            {
+                "Strategy": strat,
+                "Mean_AUC": float(np.nanmean(vals)),
+                "Std_AUC": float(np.nanstd(vals, ddof=1)),
+                "CI95_Lower": lo,
+                "CI95_Upper": hi,
+                "N_Repetitions": int(np.sum(~np.isnan(vals))),
+            }
+        )
+    pd.DataFrame(uncertainty_overall).to_csv(os.path.join(out_dir, "uncertainty_overall.csv"), index=False)
+
+    # Uncertainty by hospital
+    uncertainty_hosp_rows = []
+    for i, h in enumerate(hospitals):
+        hospital_series = {
+            "Local": local_diag_runs_np[:, i],
+            "FL": fl_diag_np[:, i],
+            "FR_LSO": fr_diag_runs_np[:, i],
+        }
+        for strat, vals in hospital_series.items():
+            lo, hi = bootstrap_ci_mean(vals, n_boot=ci_bootstraps, seed=123 + i)
+            uncertainty_hosp_rows.append(
+                {
+                    "Hospital": h,
+                    "Strategy": strat,
+                    "Mean_AUC": float(np.nanmean(vals)),
+                    "Std_AUC": float(np.nanstd(vals, ddof=1)),
+                    "CI95_Lower": lo,
+                    "CI95_Upper": hi,
+                    "N_Repetitions": int(np.sum(~np.isnan(vals))),
+                }
+            )
+    pd.DataFrame(uncertainty_hosp_rows).to_csv(os.path.join(out_dir, "uncertainty_by_hospital.csv"), index=False)
+
+    # Significance tests (paired permutation on repetition-level AUCs)
+    comparisons = [("FL", "Local"), ("FR_LSO", "FL"), ("FR_LSO", "Local")]
+    sig_rows = []
+    for i, h in enumerate(hospitals):
+        vals = {
+            "Local": local_diag_runs_np[:, i],
+            "FL": fl_diag_np[:, i],
+            "FR_LSO": fr_diag_runs_np[:, i],
+        }
+        for a, b in comparisons:
+            diff = vals[a] - vals[b]
+            lo, hi = bootstrap_ci_mean(diff, n_boot=ci_bootstraps, seed=777 + i)
+            pval = paired_permutation_pvalue(vals[a], vals[b], n_perm=perm_tests, seed=2025 + i)
+            sig_rows.append(
+                {
+                    "Hospital": h,
+                    "Comparison": f"{a}_minus_{b}",
+                    "Mean_Diff_AUC": float(np.nanmean(diff)),
+                    "Diff_CI95_Lower": lo,
+                    "Diff_CI95_Upper": hi,
+                    "Permutation_PValue": pval,
+                    "N_Repetitions": int(np.sum(~np.isnan(diff))),
+                }
+            )
+    pd.DataFrame(sig_rows).to_csv(os.path.join(out_dir, "significance_by_hospital.csv"), index=False)
+
+    sig_overall_rows = []
+    for a, b in comparisons:
+        diff = overall_runs[a].values - overall_runs[b].values
+        lo, hi = bootstrap_ci_mean(diff, n_boot=ci_bootstraps, seed=404)
+        pval = paired_permutation_pvalue(overall_runs[a].values, overall_runs[b].values, n_perm=perm_tests, seed=505)
+        sig_overall_rows.append(
+            {
+                "Comparison": f"{a}_minus_{b}",
+                "Mean_Diff_AUC": float(np.nanmean(diff)),
+                "Diff_CI95_Lower": lo,
+                "Diff_CI95_Upper": hi,
+                "Permutation_PValue": pval,
+                "N_Repetitions": int(np.sum(~np.isnan(diff))),
+            }
+        )
+    pd.DataFrame(sig_overall_rows).to_csv(os.path.join(out_dir, "significance_overall.csv"), index=False)
+
 
 def run_size_sweep(
     data: Dict[str, pd.DataFrame],
@@ -345,18 +482,19 @@ def run_size_sweep(
     max_size: int,
     step: int,
     out_dir: str,
+    show_progress: bool = True,
 ):
     hospitals = list(data.keys())
     sizes = list(range(20, max_size + 1, step))
     rows = []
 
-    for h_target in hospitals:
+    for h_target in tqdm(hospitals, desc="Hospitals (size sweep)", disable=not show_progress):
         n_total = len(data[h_target])
         if int(0.8 * n_total) < 20:
             continue
 
         valid_sizes = [s for s in sizes if s <= int(0.8 * n_total)]
-        for s in valid_sizes:
+        for s in tqdm(valid_sizes, desc=f"{h_target} sizes", leave=False, disable=not show_progress):
             auc_local_all = []
             auc_fl_all = []
             auc_fr_all = []
@@ -426,7 +564,6 @@ def run_size_sweep(
                     "fr_auc": float(np.nanmean(auc_fr_all)),
                 }
             )
-        print(f"[size_sweep] completed {h_target}")
 
     df = pd.DataFrame(rows)
     df.to_csv(os.path.join(out_dir, "size_sweep_results.csv"), index=False)
@@ -518,6 +655,9 @@ def main():
     parser.add_argument("--max-size", type=int, default=400)
     parser.add_argument("--step", type=int, default=20)
     parser.add_argument("--include-turkey-finland", action="store_true")
+    parser.add_argument("--ci-bootstraps", type=int, default=1000)
+    parser.add_argument("--perm-tests", type=int, default=2000)
+    parser.add_argument("--no-progress", action="store_true")
     args = parser.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -535,6 +675,9 @@ def main():
         local_epochs=args.local_epochs,
         lr=args.lr,
         out_dir=args.out,
+        ci_bootstraps=args.ci_bootstraps,
+        perm_tests=args.perm_tests,
+        show_progress=not args.no_progress,
     )
 
     print("Running size sweep...")
@@ -547,6 +690,7 @@ def main():
         max_size=args.max_size,
         step=args.step,
         out_dir=args.out,
+        show_progress=not args.no_progress,
     )
 
     print(f"Done. Results saved in: {args.out}")
